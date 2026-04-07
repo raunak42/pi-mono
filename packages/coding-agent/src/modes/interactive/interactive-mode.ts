@@ -60,6 +60,7 @@ import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.j
 import { createCompactionSummaryMessage } from "../../core/messages.js";
 import { findExactModelReferenceMatch, resolveModelScope } from "../../core/model-resolver.js";
 import { DefaultPackageManager } from "../../core/package-manager.js";
+import { isPromptAuthError } from "../../core/prompt-auth-error.js";
 import type { ResourceDiagnostic } from "../../core/resource-loader.js";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
 import { type SessionContext, SessionManager } from "../../core/session-manager.js";
@@ -97,6 +98,7 @@ import { ToolExecutionComponent } from "./components/tool-execution.js";
 import { TreeSelectorComponent } from "./components/tree-selector.js";
 import { UserMessageComponent } from "./components/user-message.js";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.js";
+import { processStartupPrompts, replayStartupPrompts } from "./startup-prompt-retry.js";
 import {
 	getAvailableThemes,
 	getAvailableThemesWithPaths,
@@ -126,6 +128,11 @@ function isExpandable(obj: unknown): obj is Expandable {
 type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
+};
+
+type PendingStartupPrompt = {
+	text: string;
+	images?: ImageContent[];
 };
 
 /**
@@ -219,6 +226,9 @@ export class InteractiveMode {
 
 	// Shutdown state
 	private shutdownRequested = false;
+
+	// Startup prompts that failed due to missing/expired auth and should be retried after login.
+	private pendingStartupPrompts: PendingStartupPrompt[] = [];
 
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
@@ -614,26 +624,7 @@ export class InteractiveMode {
 			this.showWarning(modelFallbackMessage);
 		}
 
-		// Process initial messages
-		if (initialMessage) {
-			try {
-				await this.session.prompt(initialMessage, { images: initialImages });
-			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-				this.showError(errorMessage);
-			}
-		}
-
-		if (initialMessages) {
-			for (const message of initialMessages) {
-				try {
-					await this.session.prompt(message);
-				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					this.showError(errorMessage);
-				}
-			}
-		}
+		await this.processStartupPrompts(initialMessage, initialImages, initialMessages);
 
 		// Main interactive loop
 		while (true) {
@@ -3918,6 +3909,37 @@ export class InteractiveMode {
 		});
 	}
 
+	private async processStartupPrompts(
+		initialMessage?: string,
+		initialImages?: ImageContent[],
+		initialMessages?: string[],
+	): Promise<void> {
+		const prompts: PendingStartupPrompt[] = [];
+		if (initialMessage) {
+			prompts.push({ text: initialMessage, images: initialImages });
+		}
+		if (initialMessages) {
+			for (const message of initialMessages) {
+				prompts.push({ text: message });
+			}
+		}
+
+		this.pendingStartupPrompts = await processStartupPrompts(prompts, {
+			sendPrompt: (prompt) =>
+				this.session.prompt(prompt.text, prompt.images ? { images: prompt.images } : undefined),
+			onError: (errorMessage) => this.showError(errorMessage),
+			isAuthError: (error) => isPromptAuthError(error),
+		});
+	}
+
+	private async replayPendingStartupPrompts(): Promise<void> {
+		this.pendingStartupPrompts = await replayStartupPrompts(this.pendingStartupPrompts, {
+			sendPrompt: (prompt) =>
+				this.session.prompt(prompt.text, prompt.images ? { images: prompt.images } : undefined),
+			onError: (errorMessage) => this.showError(errorMessage),
+		});
+	}
+
 	private async showLoginDialog(providerId: string): Promise<void> {
 		const providerInfo = this.session.modelRegistry.authStorage.getOAuthProviders().find((p) => p.id === providerId);
 		const providerName = providerInfo?.name || providerId;
@@ -3998,6 +4020,9 @@ export class InteractiveMode {
 			this.session.modelRegistry.refresh();
 			await this.updateAvailableProviderCount();
 			this.showStatus(`Logged in to ${providerName}. Credentials saved to ${getAuthPath()}`);
+			if (this.session.model?.provider === providerId) {
+				await this.replayPendingStartupPrompts();
+			}
 		} catch (error: unknown) {
 			restoreEditor();
 			const errorMsg = error instanceof Error ? error.message : String(error);
